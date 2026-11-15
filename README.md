@@ -28,6 +28,7 @@ Suite completa de personalización futurista inspirada en **Spider-Man 2099 (Mig
 - **`local/bin/lyla-widget`**: Widget holográfico de escritorio en GTK4 + Cairo con radar arácnido rotatorio en vivo.
 - **`wallpapers/`**: Fondos estáticos y fondos de video animados (`spiderman_2099_live.mp4`, `nissan_live.mp4`) y avatar circular para pantalla de bloqueo (`AccountsService`).
 - **`gnome/`**: Volcados `dconf` con todas las preferencias exactas de extensiones, temas, atajos y comportamiento de ventanas.
+- **`packages/gnome-network-displays/`** y **`roku-miracast-debug.md`**: Parche y `PKGBUILD` para **GNOME Network Displays (`0.99.0-2`)** con soporte verificado para Roku TV (WFD MICE/Avahi, latencia baja sin desconexión post-`PLAY`, video 1080p@30 High Profile a 12 Mbps con Lanczos, enrutamiento automático de audio a la TV y restauración al desconectar) más la bitácora técnica completa.
 
 ---
 
@@ -48,6 +49,7 @@ chmod +x install.sh backup.sh
 > 3. Adapta las rutas internas si tu usuario no se llama `spider-man`.
 > 4. Carga todos los volcados `dconf` para activar temas, atajos, Dash to Dock y Hanabi de inmediato.
 > 5. Configura el avatar en la pantalla de inicio de sesión de GNOME.
+> 6. Configura `avahi-daemon` / `dnsmasq` / mDNS y compila e instala la versión parcheada de `gnome-network-displays` para transmitir pantalla (1080p 12 Mbps) y audio a Roku TV.
 
 ---
 

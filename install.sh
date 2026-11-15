@@ -210,5 +210,43 @@ if [ -n "$USER_OBJ" ]; then
     gdbus call --system --dest org.freedesktop.Accounts --object-path "$USER_OBJ" --method org.freedesktop.Accounts.User.SetIconFile "$TARGET_HOME/Pictures/spiderman_2099_avatar.png" >/dev/null 2>&1 || true
 fi
 
+# 9. Soporte Miracast / Roku TV (GNOME Network Displays parcheado + Avahi mDNS)
+if [ -d "$REPO_DIR/packages/gnome-network-displays" ]; then
+    echo -e "\e[1;36m[] Verificando soporte Miracast / Roku (Avahi + dnsmasq + GNOME Network Displays parcheado)...\e[0m"
+    GND_DEPS=(avahi dnsmasq iw gst-plugin-pipewire gst-plugins-bad gst-plugins-good gst-plugins-ugly gst-rtsp-server gstreamer gtk4 json-glib libadwaita libnm libportal libportal-gtk4 libpulse libsoup3 networkmanager protobuf-c xdg-desktop-portal glib2-devel meson base-devel)
+    MISSING_GND_DEPS=()
+    for pkg in "${GND_DEPS[@]}"; do
+        if ! pacman -Qi "$pkg" &>/dev/null; then
+            MISSING_GND_DEPS+=("$pkg")
+        fi
+    done
+    if [ "${#MISSING_GND_DEPS[@]}" -gt 0 ]; then
+        sudo pacman -S --needed --noconfirm "${MISSING_GND_DEPS[@]}" || true
+    fi
+
+    # Evitar conflicto mDNS en puerto 5353 y asegurar Avahi activo para WFD MICE
+    if [ ! -f /etc/systemd/resolved.conf.d/disable-mdns.conf ]; then
+        sudo mkdir -p /etc/systemd/resolved.conf.d
+        printf '[Resolve]\nMulticastDNS=no\n' | sudo tee /etc/systemd/resolved.conf.d/disable-mdns.conf >/dev/null
+        sudo systemctl try-restart systemd-resolved.service 2>/dev/null || true
+    fi
+    sudo systemctl enable --now avahi-daemon.service 2>/dev/null || true
+
+    # Compilar e instalar GNOME Network Displays parcheado si aún no está instalado
+    if [ "$(id -u)" -ne 0 ] && ! pacman -Qi gnome-network-displays 2>/dev/null | grep -q "patched for Roku WFD"; then
+        echo -e "\e[1;36m[󰯊] Compilando e instalando gnome-network-displays parcheado (1080p 12Mbps + audio TV)...\e[0m"
+        GND_TMP="$(mktemp -d)"
+        cp "$REPO_DIR/packages/gnome-network-displays/PKGBUILD" \
+           "$REPO_DIR/packages/gnome-network-displays/roku-miracast-audio-quality.patch" \
+           "$GND_TMP/"
+        if (cd "$GND_TMP" && makepkg -sfi --noconfirm); then
+            echo -e "\e[1;32m[] gnome-network-displays parcheado instalado correctamente.\e[0m"
+        else
+            echo -e "\e[1;33m[] No se pudo compilar/instalar gnome-network-displays parcheado (puedes compilarlo manual desde packages/gnome-network-displays).\e[0m"
+        fi
+        rm -rf "$GND_TMP"
+    fi
+fi
+
 echo -e "\e[1;32m[] ¡Instalación Spider-Man 2099 // LYLA Cyber-HUD completada con éxito!\e[0m"
 echo -e "\e[1;36m    Cierra sesión y vuelve a entrar para que GNOME Shell cargue la extensión de barra superior y calendario.\e[0m"

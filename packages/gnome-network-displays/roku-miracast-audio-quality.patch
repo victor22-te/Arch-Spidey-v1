@@ -1,0 +1,950 @@
+--- a/src/app/nd-window.c
++++ b/src/app/nd-window.c
+@@ -263,6 +263,9 @@
+       break;
+ 
+     case ND_SINK_STATE_STREAMING:
++      if (self->pulse)
++        nd_pulseaudio_set_active (self->pulse, TRUE);
++
+       g_list_store_remove_all (self->connect_sink_list_model);
+       g_list_store_remove_all (self->stream_sink_list_model);
+       g_list_store_remove_all (self->error_sink_list_model);
+@@ -273,6 +276,9 @@
+       break;
+ 
+     case ND_SINK_STATE_ERROR:
++      if (self->pulse)
++        nd_pulseaudio_set_active (self->pulse, FALSE);
++
+       g_list_store_remove_all (self->connect_sink_list_model);
+       g_list_store_remove_all (self->stream_sink_list_model);
+       g_list_store_remove_all (self->error_sink_list_model);
+@@ -283,6 +289,9 @@
+       break;
+ 
+     case ND_SINK_STATE_DISCONNECTED:
++      if (self->pulse)
++        nd_pulseaudio_set_active (self->pulse, FALSE);
++
+       g_list_store_remove_all (self->connect_sink_list_model);
+       g_list_store_remove_all (self->stream_sink_list_model);
+       g_list_store_remove_all (self->error_sink_list_model);
+--- a/src/nd-meta-sink.c
++++ b/src/nd-meta-sink.c
+@@ -428,14 +428,27 @@
+                            NdSink     *sink)
+ {
+   g_autoptr(GPtrArray) needles = NULL;
++  g_autofree gchar *sink_name = NULL;
+ 
+   g_object_get (sink, "matches", &needles, NULL);
++  g_object_get (sink, "display-name", &sink_name, NULL);
+ 
+   g_return_val_if_fail (needles, FALSE);
+ 
+   for (gint i = 0; i < meta_sink->sinks->len; i++)
+     {
+       g_autoptr(GPtrArray) sub_matches = NULL;
++      g_autofree gchar *sub_name = NULL;
++
++      g_object_get (g_ptr_array_index (meta_sink->sinks, i),
++                    "display-name", &sub_name,
++                    NULL);
++
++      if (sink_name && sub_name && g_strcmp0 (sink_name, sub_name) == 0)
++        {
++          g_debug ("NdMetaSink: Merging sinks with matching display-name \"%s\"", sink_name);
++          return TRUE;
++        }
+ 
+       g_object_get (g_ptr_array_index (meta_sink->sinks, i),
+                     "matches", &sub_matches,
+--- a/src/nd-pulseaudio.c
++++ b/src/nd-pulseaudio.c
+@@ -16,6 +16,10 @@
+   pa_mainloop_api      *mainloop_api;
+   pa_context           *context;
+   guint                 null_module_idx;
++  uint32_t              null_sink_idx;
++  gchar                *null_sink_name;
++  gchar                *prev_default_sink;
++  gboolean              routing_active;
+   gchar                *name;
+   gchar                *uuid;
+ 
+@@ -191,9 +195,11 @@
+       pa_operation_cancel (self->operation);
+       g_clear_pointer (&self->operation, pa_operation_unref);
+ 
+-      g_debug ("NdPulseaudio: Error querying sink info");
+       g_debug ("NdPulseaudio: Got a sink info for the expected name");
+       self->null_module_idx = i->owner_module;
++      self->null_sink_idx = i->index;
++      g_free (self->null_sink_name);
++      self->null_sink_name = g_strdup (i->name);
+       return_idle_success (self->init_task);
+       g_clear_object (&self->init_task);
+       return;
+@@ -218,12 +224,224 @@
+ }
+ 
+ static void
++nd_pulseaudio_wait_op_locked (NdPulseaudio *self, pa_operation *op)
++{
++  if (!op)
++    return;
++
++  while (pa_operation_get_state (op) == PA_OPERATION_RUNNING &&
++         PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
++    pa_threaded_mainloop_wait (self->mainloop);
++
++  pa_operation_unref (op);
++}
++
++static void
++on_pa_success_signal_cb (pa_context *c, int success, void *userdata)
++{
++  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
++
++  if (!success)
++    g_debug ("NdPulseaudio: PA operation failed: %s", pa_strerror (pa_context_errno (c)));
++
++  pa_threaded_mainloop_signal (self->mainloop, 0);
++}
++
++static void
++on_pa_server_info_cb (pa_context *c, const pa_server_info *info, void *userdata)
++{
++  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
++
++  if (info && info->default_sink_name &&
++      g_strcmp0 (info->default_sink_name, self->null_sink_name) != 0)
++    {
++      g_free (self->prev_default_sink);
++      self->prev_default_sink = g_strdup (info->default_sink_name);
++    }
++
++  pa_threaded_mainloop_signal (self->mainloop, 0);
++}
++
++static void
++on_pa_query_null_sink_cb (pa_context *c, const pa_sink_info *i, int eol, void *userdata)
++{
++  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
++
++  if (eol == 0 && i)
++    {
++      self->null_sink_idx = i->index;
++      if (!self->null_sink_name)
++        self->null_sink_name = g_strdup (i->name);
++    }
++
++  if (eol != 0)
++    pa_threaded_mainloop_signal (self->mainloop, 0);
++}
++
++typedef struct
++{
++  NdPulseaudio *self;
++  GArray       *ids;
++  gboolean      match_null_sink;
++} PaMoveCollectCtx;
++
++static void
++on_pa_collect_sink_inputs_cb (pa_context *c, const pa_sink_input_info *i, int eol, void *userdata)
++{
++  PaMoveCollectCtx *ctx = userdata;
++
++  if (eol == 0 && i)
++    {
++      gboolean is_on_null = (i->sink == ctx->self->null_sink_idx);
++      const gchar *role = i->proplist ? pa_proplist_gets (i->proplist, PA_PROP_MEDIA_ROLE) : NULL;
++
++      if (ctx->match_null_sink ? is_on_null : (!is_on_null && g_strcmp0 (role, "event") != 0))
++        g_array_append_val (ctx->ids, i->index);
++    }
++
++  if (eol != 0)
++    pa_threaded_mainloop_signal (ctx->self->mainloop, 0);
++}
++
++static void
++nd_pulseaudio_move_matching_inputs_locked (NdPulseaudio *self,
++                                           gboolean      match_null_sink,
++                                           const gchar  *target_sink_name)
++{
++  g_autoptr(GArray) ids = g_array_new (FALSE, FALSE, sizeof (uint32_t));
++  PaMoveCollectCtx ctx = {
++    .self = self,
++    .ids = ids,
++    .match_null_sink = match_null_sink,
++  };
++
++  nd_pulseaudio_wait_op_locked (self,
++                                pa_context_get_sink_input_info_list (self->context,
++                                                                     on_pa_collect_sink_inputs_cb,
++                                                                     &ctx));
++
++  for (guint k = 0; k < ids->len; k++)
++    {
++      uint32_t idx = g_array_index (ids, uint32_t, k);
++      nd_pulseaudio_wait_op_locked (self,
++                                    pa_context_move_sink_input_by_name (self->context,
++                                                                        idx,
++                                                                        target_sink_name,
++                                                                        on_pa_success_signal_cb,
++                                                                        self));
++    }
++}
++
++static void
++nd_pulseaudio_restore_routing_locked (NdPulseaudio *self)
++{
++  g_autofree gchar *restore_sink = NULL;
++
++  if (!self->routing_active)
++    return;
++
++  self->routing_active = FALSE;
++  restore_sink = g_steal_pointer (&self->prev_default_sink);
++  if (!restore_sink || !*restore_sink)
++    return;
++
++  if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
++    return;
++
++  nd_pulseaudio_wait_op_locked (self,
++                                pa_context_set_default_sink (self->context,
++                                                             restore_sink,
++                                                             on_pa_success_signal_cb,
++                                                             self));
++  if (self->null_sink_idx != PA_INVALID_INDEX)
++    nd_pulseaudio_move_matching_inputs_locked (self, TRUE, restore_sink);
++
++  g_info ("NdPulseaudio: Restored default audio sink to %s", restore_sink);
++}
++
++/**
++ * nd_pulseaudio_set_active:
++ * @self: a #NdPulseaudio
++ * @active: %TRUE while actively casting to route audio to the TV sink,
++ *   %FALSE to restore the original system output device.
++ */
++void
++nd_pulseaudio_set_active (NdPulseaudio *self, gboolean active)
++{
++  g_return_if_fail (ND_IS_PULSEAUDIO (self));
++
++  if (!self->context || !self->mainloop || self->null_module_idx == PA_INVALID_INDEX)
++    return;
++
++  pa_threaded_mainloop_lock (self->mainloop);
++
++  if (pa_context_get_state (self->context) != PA_CONTEXT_READY)
++    {
++      pa_threaded_mainloop_unlock (self->mainloop);
++      return;
++    }
++
++  if (!active)
++    {
++      nd_pulseaudio_restore_routing_locked (self);
++      pa_threaded_mainloop_unlock (self->mainloop);
++      return;
++    }
++
++  if (self->routing_active)
++    {
++      pa_threaded_mainloop_unlock (self->mainloop);
++      return;
++    }
++
++  if (!self->null_sink_name)
++    self->null_sink_name = g_strdup_printf (ND_PA_SINK "_%.8s", self->uuid);
++
++  if (self->null_sink_idx == PA_INVALID_INDEX)
++    nd_pulseaudio_wait_op_locked (self,
++                                  pa_context_get_sink_info_by_name (self->context,
++                                                                    self->null_sink_name,
++                                                                    on_pa_query_null_sink_cb,
++                                                                    self));
++
++  if (self->null_sink_idx == PA_INVALID_INDEX)
++    {
++      g_warning ("NdPulseaudio: Could not resolve null sink %s for routing", self->null_sink_name);
++      pa_threaded_mainloop_unlock (self->mainloop);
++      return;
++    }
++
++  nd_pulseaudio_wait_op_locked (self,
++                                pa_context_get_server_info (self->context,
++                                                            on_pa_server_info_cb,
++                                                            self));
++
++  nd_pulseaudio_wait_op_locked (self,
++                                pa_context_set_default_sink (self->context,
++                                                             self->null_sink_name,
++                                                             on_pa_success_signal_cb,
++                                                             self));
++  nd_pulseaudio_move_matching_inputs_locked (self, FALSE, self->null_sink_name);
++  self->routing_active = TRUE;
++
++  g_info ("NdPulseaudio: Routed audio output to %s (previous default=%s)",
++          self->null_sink_name,
++          self->prev_default_sink ? self->prev_default_sink : "none");
++
++  pa_threaded_mainloop_unlock (self->mainloop);
++}
++
++static void
+ nd_pulseaudio_unload_module_cb (pa_context *c, int success, void *userdata)
+ {
++  NdPulseaudio *self = ND_PULSEAUDIO (userdata);
++
+   if (success)
+     g_info ("NdPulseaudio: Module unloaded");
+   else
+     g_warning ("NdPulseaudio: Error unloading module");
++
++  pa_threaded_mainloop_signal (self->mainloop, 0);
+ }
+ 
+ void
+@@ -231,22 +449,42 @@
+ {
+   g_debug ("NdPulseaudio: Unloading module");
+ 
+-  if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
++  if (!self || !self->context || !self->mainloop)
+     return;
+-  while (pa_context_get_state (self->context) != PA_CONTEXT_READY)
++
++  if (self->null_module_idx == PA_INVALID_INDEX)
++    return;
++
++  pa_threaded_mainloop_lock (self->mainloop);
++
++  if (!PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
++    {
++      pa_threaded_mainloop_unlock (self->mainloop);
++      return;
++    }
++
++  while (pa_context_get_state (self->context) != PA_CONTEXT_READY &&
++         PA_CONTEXT_IS_GOOD (pa_context_get_state (self->context)))
+     pa_threaded_mainloop_wait (self->mainloop);
++
++  nd_pulseaudio_restore_routing_locked (self);
++
+   pa_operation *operation = pa_context_unload_module (self->context,
+                                                       self->null_module_idx,
+                                                       nd_pulseaudio_unload_module_cb,
+-                                                      NULL);
++                                                      self);
+   if (!operation)
+     {
+       g_warning ("NdPulseaudio: Error unloading module operation");
++      pa_threaded_mainloop_unlock (self->mainloop);
+       return;
+     }
+-  while (pa_operation_get_state (operation) == PA_OPERATION_RUNNING)
+-    pa_threaded_mainloop_wait (self->mainloop);
+-  pa_operation_unref (operation);
++
++  nd_pulseaudio_wait_op_locked (self, operation);
++  self->null_module_idx = PA_INVALID_INDEX;
++  self->null_sink_idx = PA_INVALID_INDEX;
++
++  pa_threaded_mainloop_unlock (self->mainloop);
+ }
+ 
+ static void
+@@ -264,19 +502,22 @@
+       break;
+ 
+     case PA_CONTEXT_READY:
+-      if (!self->init_task)
+-        return;
+-
+-      g_debug ("NdPulseaudio: Querying sink info by name");
+-      g_autofree gchar *sink_name = g_strdup_printf (ND_PA_SINK "_%.8s", self->uuid);
+-      self->operation = pa_context_get_sink_info_by_name (self->context,
+-                                                          sink_name,
+-                                                          on_pa_nd_sink_got_info,
+-                                                          self);
++      {
++        if (!self->init_task)
++          return;
++
++        g_debug ("NdPulseaudio: Querying sink info by name");
++        g_autofree gchar *sink_name = g_strdup_printf (ND_PA_SINK "_%.8s", self->uuid);
++        self->operation = pa_context_get_sink_info_by_name (self->context,
++                                                            sink_name,
++                                                            on_pa_nd_sink_got_info,
++                                                            self);
++      }
+       break;
+ 
+     case PA_CONTEXT_FAILED:
+     case PA_CONTEXT_TERMINATED:
++      pa_threaded_mainloop_signal (self->mainloop, 0);
+       if (!self->init_task)
+         return;
+ 
+@@ -377,15 +618,22 @@
+       g_clear_object (&self->init_task);
+     }
+ 
++  if (self->mainloop)
++    pa_threaded_mainloop_stop (self->mainloop);
++
+   if (self->operation)
+     pa_operation_cancel (self->operation);
+   g_clear_pointer (&self->operation, pa_operation_unref);
+   if (self->context)
+-    pa_context_disconnect (self->context);
++    {
++      pa_context_set_state_callback (self->context, NULL, NULL);
++      pa_context_disconnect (self->context);
++    }
+   g_clear_pointer (&self->context, pa_context_unref);
+   self->mainloop_api = NULL;
+-  pa_threaded_mainloop_stop (self->mainloop);
+   g_clear_pointer (&self->mainloop, pa_threaded_mainloop_free);
++  g_clear_pointer (&self->null_sink_name, g_free);
++  g_clear_pointer (&self->prev_default_sink, g_free);
+   g_clear_pointer (&self->name, g_free);
+   g_clear_pointer (&self->uuid, g_free);
+ 
+@@ -420,6 +668,7 @@
+ nd_pulseaudio_init (NdPulseaudio *self)
+ {
+   self->null_module_idx = PA_INVALID_INDEX;
++  self->null_sink_idx = PA_INVALID_INDEX;
+ }
+ 
+ GstElement *
+--- a/src/nd-pulseaudio.h
++++ b/src/nd-pulseaudio.h
+@@ -14,6 +14,9 @@
+ 
+ GstElement           *nd_pulseaudio_get_source (NdPulseaudio *self);
+ 
++void  nd_pulseaudio_set_active (NdPulseaudio *self,
++                                gboolean      active);
++
+ void  nd_pulseaudio_unload (NdPulseaudio *self);
+ 
+ G_END_DECLS
+--- a/src/nd-wfd-mice-provider.c
++++ b/src/nd-wfd-mice-provider.c
+@@ -314,15 +314,23 @@
+ 
+   gchar buffer[1024];
+   GInputStream * istream;
+-  GError * error;
++  g_autoptr(GError) error = NULL;
++  gssize n_read;
+ 
+   istream = g_io_stream_get_input_stream (G_IO_STREAM (connection));
+ 
+-  g_input_stream_read (istream, buffer, sizeof (buffer), NULL, &error);
++  n_read = g_input_stream_read (istream, buffer, sizeof (buffer) - 1, NULL, &error);
+   if (error != NULL)
+-    g_warning ("NdWFDMiceProvider: Failed to connect to signalling host: %s", error->message);
++    {
++      g_warning ("NdWFDMiceProvider: Failed to read from signalling host: %s", error->message);
++      return;
++    }
+ 
+-  g_debug ("NdWFDMiceProvider: Received Message: %s", buffer);
++  if (n_read >= 0)
++    {
++      buffer[n_read] = '\0';
++      g_debug ("NdWFDMiceProvider: Received %" G_GSSIZE_FORMAT " bytes signalling message", n_read);
++    }
+ 
+   return;
+ }
+--- a/src/nd-wfd-mice-sink.c
++++ b/src/nd-wfd-mice-sink.c
+@@ -350,7 +350,7 @@
+ static void
+ play_request_cb (NdWFDMiceSink *sink, GstRTSPContext *ctx, WfdClient *client)
+ {
+-  g_debug ("NdWFDMiceSink: Got play request from client");
++  g_message ("NdWFDMiceSink: Got RTSP PLAY request from client! Starting stream...");
+ 
+   sink->state = ND_SINK_STATE_STREAMING;
+   g_object_notify (G_OBJECT (sink), "state");
+@@ -421,6 +421,8 @@
+ static void
+ closed_cb (NdWFDMiceSink *sink, WfdClient *client)
+ {
++  g_message ("NdWFDMiceSink: RTSP connection closed (sink state=%d)", sink->state);
++
+   if (sink->state == ND_SINK_STATE_DISCONNECTED)
+     return;
+ 
+--- a/src/stream/nd-stream.c
++++ b/src/stream/nd-stream.c
+@@ -368,6 +368,8 @@
+ 
+     case ND_SINK_STATE_STREAMING:
+       g_debug ("NdStream: Streaming");
++      if (self->pulse)
++        nd_pulseaudio_set_active (self->pulse, TRUE);
+       break;
+ 
+     case ND_SINK_STATE_ERROR:
+@@ -375,6 +377,8 @@
+ 
+     case ND_SINK_STATE_DISCONNECTED:
+       g_debug ("NdStream: Sink disconnected");
++      if (self->pulse)
++        nd_pulseaudio_set_active (self->pulse, FALSE);
+ 
+       /* Quit the application */
+       g_debug ("NdStream: Quitting");
+--- a/src/wfd/wfd-client.c
++++ b/src/wfd/wfd-client.c
+@@ -138,35 +138,37 @@
+   else
+     g_warning ("No codec/resolution could be found, falling back to defaults!");
+ 
+-#if 0
+-  /* The native resolution reported by some devices is just useless */
+-  if (codec->native)
+-    self->params->selected_resolution = wfd_resolution_copy (codec->native);
+-  else
++  if (codec)
+     {
+-      /* Find a good resolution. */
+       g_autoptr(GList) resolutions = NULL;
+       GList *last;
+ 
+       resolutions = wfd_video_codec_get_resolutions (codec);
+-      resolutions = g_list_sort (resolutions, compare_resolutions);
+-      last = g_list_last (resolutions);
+-      if (last)
+-        self->params->selected_resolution = wfd_resolution_copy ((WfdResolution *) last->data);
+-      else
++      if (resolutions)
+         {
+-#endif
+-  /* Create a standard full HD resolution if everything fails. */
+-  g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
+-  self->params->selected_resolution = wfd_resolution_new ();
+-  self->params->selected_resolution->width = 1920;
+-  self->params->selected_resolution->height = 1080;
+-  self->params->selected_resolution->refresh_rate = 30;
+-  self->params->selected_resolution->interlaced = FALSE;
+-#if 0
+-}
+-}
+-#endif
++          resolutions = g_list_sort (resolutions, compare_resolutions);
++          last = g_list_last (resolutions);
++          if (last)
++            {
++              self->params->selected_resolution = wfd_resolution_copy ((WfdResolution *) last->data);
++              g_message ("WfdClient: Successfully negotiated resolution %dx%d@%d with sink",
++                         self->params->selected_resolution->width,
++                         self->params->selected_resolution->height,
++                         self->params->selected_resolution->refresh_rate);
++            }
++        }
++    }
++
++  if (!self->params->selected_resolution)
++    {
++      /* Create a standard full HD resolution if everything fails. */
++      g_warning ("WfdClient: No resolution found, falling back to standard FullHD resolution.");
++      self->params->selected_resolution = wfd_resolution_new ();
++      self->params->selected_resolution->width = 1920;
++      self->params->selected_resolution->height = 1080;
++      self->params->selected_resolution->refresh_rate = 30;
++      self->params->selected_resolution->interlaced = FALSE;
++    }
+   g_debug ("selected resolution %i, %i @%i", self->params->selected_resolution->width, self->params->selected_resolution->height, self->params->selected_resolution->refresh_rate);
+ 
+   /* We currently only support AAC with two channels  */
+@@ -267,6 +269,8 @@
+   gst_rtsp_message_add_header_by_name (&msg, "Content-Type", "text/parameters");
+   gst_rtsp_message_set_body (&msg, (guint8 *) body, strlen (body));
+ 
++  g_message ("WfdClient: Sending M4 SET_PARAMETER request to sink:\n%s", body);
++
+   gst_rtsp_client_send_message (GST_RTSP_CLIENT (self), NULL, &msg);
+ 
+   gst_rtsp_message_unset (&msg);
+@@ -316,7 +320,8 @@
+       break;
+ 
+     case INIT_STATE_M3_SOURCE_GET_PARAMS:
+-      g_debug ("WfdClient: GET_PARAMS done");
++      g_message ("WfdClient: GET_PARAMS done. Sink body:\n%.*s",
++                 (int) ctx->response->body_size, (char *) ctx->response->body);
+       wfd_params_from_sink (self->params, ctx->response->body, ctx->response->body_size);
+ 
+       /* XXX: Pick the better profile if we have an encoder that supports it! */
+@@ -352,7 +357,8 @@
+    */
+   if (ctx->request &&
+       (ctx->request->type_data.request.method == GST_RTSP_PLAY ||
+-       ctx->request->type_data.request.method == GST_RTSP_PAUSE))
++       ctx->request->type_data.request.method == GST_RTSP_PAUSE ||
++       ctx->request->type_data.request.method == GST_RTSP_TEARDOWN))
+     {
+       if (g_str_has_suffix (uri->abspath, "/streamid=0"))
+         return g_strndup (uri->abspath, strlen (uri->abspath) - 11);
+--- a/src/wfd/wfd-media-factory.c
++++ b/src/wfd/wfd-media-factory.c
+@@ -46,17 +46,18 @@
+ {
+   g_autoptr(GstClock) clock = NULL;
+   QOSData *qos_data = user_data;
+-  GstClockTime now;
++  GstClockTimeDiff now;
+ 
+   clock = gst_element_get_clock (elem);
+   if (!clock)
+     return;
+ 
+-  now = MAX (0, gst_clock_get_time (clock) - gst_element_get_base_time (elem));
++  now = GST_CLOCK_DIFF (gst_element_get_base_time (elem), gst_clock_get_time (clock));
++  if (now < 0)
++    now = 0;
++
+   if (buf->pts != GST_CLOCK_TIME_NONE)
+     {
+-      GstEvent *qos_event;
+-      gdouble proportion;
+       GstClockTimeDiff pts;
+       GstClockTimeDiff late;
+ 
+@@ -67,17 +68,17 @@
+ 
+       late = MAX (0, now - pts);
+ 
+-      /* Ignore the first few frames. */
+-      if (pts > 100 * GST_MSECOND && (late - 50 * GST_MSECOND >= 0 || -(late - 50 * GST_MSECOND) <= pts))
++      /* Ignore startup frames and avoid unsigned underflow/negative-late false QoS triggers. */
++      if (pts > 500 * GST_MSECOND && late > 100 * GST_MSECOND)
+         {
+-          /* We stop accepting things at more than 50ms delay;
+-           * Just use late / 50ms for the long term proportion. */
+-          proportion = late / (gdouble) (50 * GST_MSECOND);
++          GstEvent *qos_event;
++          gdouble proportion = late / (gdouble) (100 * GST_MSECOND);
+ 
+-          /* g_debug ("Sending QOS event with proportion %.2f", proportion); */
++          g_debug ("WfdMediaFactory: Sending QOS underflow (pts=%" GST_TIME_FORMAT ", now=%" GST_TIME_FORMAT ", late=%" GST_TIME_FORMAT ", proportion=%.2f)",
++                   GST_TIME_ARGS (pts), GST_TIME_ARGS (now), GST_TIME_ARGS (late), proportion);
+           qos_event = gst_event_new_qos (GST_QOS_TYPE_UNDERFLOW,
+                                          proportion,
+-                                         late - 50 * GST_MSECOND,
++                                         late - 100 * GST_MSECOND,
+                                          pts);
+ 
+           gst_element_send_event (elem, qos_event);
+@@ -146,7 +147,9 @@
+ 
+   scale = gst_element_factory_make ("videoscale", "wfd-scale");
+   g_object_set (scale,
+-                "qos", TRUE,
++                "method", 3, /* lanczos for sharp scaling (e.g. 1366x768 -> 1920x1080) */
++                "n-threads", (guint) 2,
++                "qos", FALSE,
+                 NULL);
+   success &= gst_bin_add (bin, scale);
+ 
+@@ -154,6 +157,7 @@
+                               "framerate", GST_TYPE_FRACTION, 30, 1,
+                               "width", G_TYPE_INT, 1920,
+                               "height", G_TYPE_INT, 1080,
++                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                               NULL);
+   sinkfilter = gst_element_factory_make ("capsfilter", "wfd-sinkfilter");
+   success &= gst_bin_add (bin, sinkfilter);
+@@ -164,13 +168,15 @@
+ 
+   convert = gst_element_factory_make ("videoconvert", "wfd-videoconvert");
+   g_object_set (convert,
+-                "qos", TRUE,
++                "n-threads", (guint) 2,
++                "qos", FALSE,
+                 NULL);
+   success &= gst_bin_add (bin, convert);
+ 
+   queue_pre_encoder = gst_element_factory_make ("queue", "wfd-pre-encoder-queue");
+   g_object_set (queue_pre_encoder,
+                 "max-size-buffers", (guint) 1,
++                "max-size-time", (guint64) 0,
+                 "leaky", 0,
+                 NULL);
+   success &= gst_bin_add (bin, queue_pre_encoder);
+@@ -210,6 +216,26 @@
+       success &= gst_bin_add (bin, encoder);
+ 
+       gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
++      /* Configure zero-latency settings before SETUP preroll so x264enc does not
++       * buffer 40 lookahead frames (~1.7s latency) during gst_rtsp_media_prepare. */
++      g_object_set (encoder,
++                    "qos", FALSE,
++                    "pass", 0,
++                    "tune", 0x4,
++                    "speed-preset", 2, /* superfast */
++                    "threads", (guint) 2,
++                    "vbv-buf-capacity", (guint) 250,
++                    "dct8x8", FALSE,
++                    "ref", 1,
++                    "cabac", FALSE,
++                    "sync-lookahead", 0,
++                    "b-adapt", FALSE,
++                    "bframes", (guint) 0,
++                    "rc-lookahead", 0,
++                    "key-int-max", (guint) 30,
++                    "insert-vui", TRUE,
++                    "sliced-threads", FALSE,
++                    NULL);
+       break;
+ 
+     case ELEMENT_VAH264:
+@@ -307,7 +333,7 @@
+   success &= gst_bin_add (bin, queue_mpegmux_video);
+   g_object_set (queue_mpegmux_video,
+                 "max-size-buffers", (guint) 1000,
+-                "max-size-time", 500 * GST_MSECOND,
++                "max-size-time", (guint64) 0,
+                 NULL);
+ 
+   success &= gst_element_link_many (source,
+@@ -390,15 +416,23 @@
+   queue_mpegmux_audio = gst_element_factory_make ("queue", "wfd-mpegmux-audio-queue");
+   g_object_set (queue_mpegmux_audio,
+                 "max-size-buffers", (guint) 100000,
+-                "max-size-time", 500 * GST_MSECOND,
++                "max-size-time", (guint64) 0,
+                 "leaky", 0,
+                 NULL);
+   success &= gst_bin_add (audio_pipeline, queue_mpegmux_audio);
+ 
+-  caps = gst_caps_new_simple ("audio/mpeg",
+-                              "channels", G_TYPE_INT, 2,
+-                              "rate", G_TYPE_INT, 48000,
+-                              NULL);
++  if (wfd_media_factory_profiles[self->factory_profile].audio_encoder == ELEMENT_AAC_FDK)
++    caps = gst_caps_new_simple ("audio/mpeg",
++                                "mpegversion", G_TYPE_INT, 4,
++                                "stream-format", G_TYPE_STRING, "adts",
++                                "channels", G_TYPE_INT, 2,
++                                "rate", G_TYPE_INT, 48000,
++                                NULL);
++  else
++    caps = gst_caps_new_simple ("audio/mpeg",
++                                "channels", G_TYPE_INT, 2,
++                                "rate", G_TYPE_INT, 48000,
++                                NULL);
+ 
+   success &= gst_element_link_many (audio_source, audioresample, audioconvert, NULL);
+   success &= gst_element_link (audioconvert, audioencoder);
+@@ -448,13 +482,15 @@
+   success &= gst_bin_add (bin, mpegmux);
+   g_object_set (mpegmux,
+                 "alignment", (gint) 7, /* Force the correct alignment for UDP */
++                "latency", (guint64) (25 * GST_MSECOND),
+                 NULL);
+ 
+ 
+   queue_pre_payloader = gst_element_factory_make ("queue", "wfd-pre-payloader-queue");
+   success &= gst_bin_add (bin, queue_pre_payloader);
+   g_object_set (queue_pre_payloader,
+-                "max-size-buffers", (guint) 1,
++                "max-size-buffers", (guint) 100,
++                "max-size-time", (guint64) 0,
+                 "leaky", 0,
+                 NULL);
+ 
+@@ -494,17 +530,58 @@
+   return (GstElement *) g_steal_pointer (&bin);
+ }
+ 
++static GstBusSyncReply
++pipeline_bus_sync_handler (GstBus *bus, GstMessage *message, gpointer user_data)
++{
++  if (GST_MESSAGE_TYPE (message) == GST_MESSAGE_ERROR)
++    {
++      GError *err = NULL;
++      gchar *dbg = NULL;
++      gst_message_parse_error (message, &err, &dbg);
++      g_warning ("WfdPipeline ERROR from %s: %s (debug: %s)",
++                 GST_OBJECT_NAME (message->src), err ? err->message : "unknown", dbg ? dbg : "none");
++      g_clear_error (&err);
++      g_free (dbg);
++    }
++  else if (GST_MESSAGE_TYPE (message) == GST_MESSAGE_WARNING)
++    {
++      GError *err = NULL;
++      gchar *dbg = NULL;
++      gst_message_parse_warning (message, &err, &dbg);
++      g_warning ("WfdPipeline WARNING from %s: %s (debug: %s)",
++                 GST_OBJECT_NAME (message->src), err ? err->message : "unknown", dbg ? dbg : "none");
++      g_clear_error (&err);
++      g_free (dbg);
++    }
++  return GST_BUS_PASS;
++}
++
+ static GstElement *
+ wfd_media_factory_create_pipeline (GstRTSPMediaFactory *factory, GstRTSPMedia *media)
+ {
+   GstElement *pipeline;
++  GstBus *bus;
+ 
+   pipeline = GST_RTSP_MEDIA_FACTORY_CLASS (wfd_media_factory_parent_class)->create_pipeline (factory, media);
+ 
+-  /* We need a high latency for the openh264 encoder at least when the
+-   * usage-type is set to "screen". After e.g. scene changes the latency will
+-   * be very high for short periods of time, and this prevents further issues. */
+-  gst_pipeline_set_latency (GST_PIPELINE (pipeline), 500 * GST_MSECOND);
++  bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
++  if (bus)
++    {
++      gst_bus_set_sync_handler (bus, pipeline_bus_sync_handler, NULL, NULL);
++      gst_object_unref (bus);
++    }
++
++  {
++    g_autoptr(GstElement) encoder = gst_bin_get_by_name (GST_BIN (pipeline), "wfd-encoder");
++    GstElementFactory *encoder_factory = encoder ? gst_element_get_factory (encoder) : NULL;
++    const gchar *factory_name = encoder_factory ? gst_plugin_feature_get_name (GST_PLUGIN_FEATURE (encoder_factory)) : NULL;
++
++    /* High 500ms pipeline latency was a workaround for OpenH264 screen mode spikes;
++     * for zerolatency x264 / HW encoders it forces multiudpsink to stall ~500ms
++     * after PLAY before sending the first UDP packet, tripping sink timeouts. */
++    if (g_strcmp0 (factory_name, "openh264enc") == 0)
++      gst_pipeline_set_latency (GST_PIPELINE (pipeline), 500 * GST_MSECOND);
++  }
+ 
+   return pipeline;
+ }
+@@ -527,10 +604,13 @@
+   guint gop_size = resolution->refresh_rate;
+   guint bitrate_kbit = wfd_video_codec_get_max_bitrate_kbit (codec);
+ 
+-  /* Limit initial video bitrate to 512kBit/s to ensure we don't
+-   * saturate the wifi link.
+-   * This is a rather bad method, but it kind of works. */
+-  bitrate_kbit = MIN (bitrate_kbit, 512 * 8);
++  /* Allow crisp high-bitrate streaming (up to 12 Mbps, within Level 4.0 caps)
++   * instead of the legacy 4096 kbps cap. */
++  bitrate_kbit = MIN (bitrate_kbit, 12000);
++
++  g_debug ("WfdMediaFactory: Configuring %dx%d@%u profile=%d level=%d bitrate=%ukbps gop=%u",
++           resolution->width, resolution->height, resolution->refresh_rate,
++           codec->profile, codec->level, bitrate_kbit, gop_size);
+ 
+   if (resolution->interlaced)
+     g_warning ("Resolution should never be set to interlaced as that is not supported with all codecs.");
+@@ -572,6 +652,7 @@
+                               "framerate", GST_TYPE_FRACTION, resolution->refresh_rate, 1,
+                               "width", G_TYPE_INT, resolution->width,
+                               "height", G_TYPE_INT, resolution->height,
++                              "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+                               NULL);
+ 
+   sinkfilter = gst_bin_get_by_name (bin, "wfd-sinkfilter");
+@@ -595,38 +676,41 @@
+       break;
+ 
+     case ELEMENT_X264:
+-      if (codec->profile == WFD_H264_PROFILE_HIGH)
+-        {
+-          profile = codec->profile;
+-          gst_preset_load_preset (GST_PRESET (encoder), "Profile High");
+-        }
+-      else
+-        {
+-          profile = WFD_H264_PROFILE_BASE;
+-          gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
+-        }
++      {
++        gboolean use_high = (codec->profile == WFD_H264_PROFILE_HIGH);
+ 
+-      g_object_set (encoder,
+-                    "qos", TRUE,
+-                    "pass", 4, /* constant bit rate encoding */
+-                    "tune", 0x4, /* zero latency */
+-                    "speed-preset", 1, /* ultrafast */
+-                    "rc-lookahead", 1,
+-                    "threads", 1,
+-                    "vbv-buf-capacity", 50,
+-                    "dct8x8", FALSE,
+-                    "ref", 1,
+-                    "cabac", FALSE,
+-                    "sync-lookahead", 0,
+-                    "b-adapt", FALSE,
+-                    "bframes", (guint) 0,
+-                    "rc-lookahead", 0,
+-                    "key-int-max", (guint) gop_size,
+-                    "interlaced", resolution->interlaced,
+-                    "bitrate",  bitrate_kbit,
+-                    "insert-vui", TRUE,
+-                    "sliced-threads", FALSE,
+-                    NULL);
++        if (use_high)
++          {
++            profile = WFD_H264_PROFILE_HIGH;
++            gst_preset_load_preset (GST_PRESET (encoder), "Profile High");
++          }
++        else
++          {
++            profile = WFD_H264_PROFILE_BASE;
++            gst_preset_load_preset (GST_PRESET (encoder), "Profile Baseline");
++          }
++
++        g_object_set (encoder,
++                      "qos", FALSE,
++                      "pass", 0, /* constant bit rate encoding */
++                      "tune", 0x4, /* zero latency */
++                      "speed-preset", 2, /* superfast */
++                      "threads", (guint) 2,
++                      "vbv-buf-capacity", (guint) 250,
++                      "dct8x8", use_high,
++                      "ref", 1,
++                      "cabac", use_high,
++                      "sync-lookahead", 0,
++                      "b-adapt", FALSE,
++                      "bframes", (guint) 0,
++                      "rc-lookahead", 0,
++                      "key-int-max", (guint) gop_size,
++                      "interlaced", resolution->interlaced,
++                      "bitrate",  bitrate_kbit,
++                      "insert-vui", TRUE,
++                      "sliced-threads", FALSE,
++                      NULL);
++      }
+       break;
+ 
+     case ELEMENT_VAH264:
+@@ -690,6 +774,7 @@
+ 
+           /* Hook up the audio channel */
+           gst_element_link_pads (audio_pipeline, "src", mpegmux, "sink_4352");
++          gst_element_sync_state_with_parent (GST_ELEMENT (audio_pipeline));
+         }
+       else
+         {
+--- a/src/wfd/wfd-video-codec.c
++++ b/src/wfd/wfd-video-codec.c
+@@ -436,7 +436,7 @@
+ gchar *
+ wfd_video_codec_get_descriptor_for_resolution (WfdVideoCodec *self, const WfdResolution *resolution)
+ {
+-  guint16 cae_sup, vesa_sup, hh_sup;
++  guint32 cae_sup, vesa_sup, hh_sup;
+   guint32 slice_enc_params;
+   guint8 frame_rate_ctrl_sup;
+ 

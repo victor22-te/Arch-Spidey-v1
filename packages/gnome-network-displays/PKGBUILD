@@ -1,0 +1,66 @@
+# Maintainer: Mark Wagie <mark dot wagie at proton dot me>
+# Patched by Spider-Man 2099 dotfiles for Roku Miracast (WFD Mice + P2P),
+# 1080p High-Profile 12Mbps quality, auto PipeWire audio routing, and exit fix.
+pkgname=gnome-network-displays
+pkgver=0.99.0
+pkgrel=2
+pkgdesc="Screencasting for GNOME. Supports Miracast and Chromecast (patched for Roku WFD quality & audio routing)."
+arch=('x86_64')
+url="https://gitlab.gnome.org/GNOME/gnome-network-displays"
+license=('GPL-3.0-or-later')
+depends=(
+  'avahi'
+  'dnsmasq'
+  'gst-plugin-pipewire'
+  'gst-plugins-bad'
+  'gst-plugins-good'
+  'gst-plugins-ugly'
+  'gst-rtsp-server'
+  'gstreamer'
+  'gtk4'
+  'json-glib'
+  'libadwaita'
+  'libnm'
+  'libportal'
+  'libportal-gtk4'
+  'libpulse'
+  'libsoup3'
+  'networkmanager'
+  'protobuf-c'
+  'xdg-desktop-portal'
+)
+makedepends=(
+  'glib2-devel'
+  'meson'
+)
+optdepends=('gstreamer-vaapi')
+source=(
+  "$url/-/archive/$pkgver/$pkgname-$pkgver.tar.gz"
+  'roku-miracast-audio-quality.patch'
+)
+sha256sums=(
+  'b6314d25be7589c621b106c1712b00277c9b4d01d4796a78e987f10c0c1d1400'
+  '769340f8712d4639ccf6f5d274e0ed997fc8fbd7e1428ba630818d48d2492bc7'
+)
+
+prepare() {
+  cd "$pkgname-$pkgver"
+
+  patch -Np1 -i "$srcdir/roku-miracast-audio-quality.patch"
+
+  # Remove hardcoded libexec path
+  sed -i 's/libexec/lib/g' src/nd-systemd-helpers.c src/meson.build
+}
+
+build() {
+  arch-meson "$pkgname-$pkgver" build
+  meson compile -C build
+}
+
+check() {
+  meson test -C build --no-rebuild --print-errorlogs
+}
+
+package() {
+  meson install -C build --no-rebuild --destdir "$pkgdir"
+}
